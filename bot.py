@@ -10,7 +10,7 @@ from telebot import types
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8840707429:AAFYUbZK9vJ0p0M0MK9uIRsJ5XQmpr9Lm3M")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "7120490255"))
-AUTO_SIGNAL_INTERVAL = 600  # 10 минут в секундах
+AUTO_SIGNAL_INTERVAL = 600  # 10 минут
 
 PAIRS = {
     "AUD/USD": "AUDUSD=X",
@@ -27,12 +27,9 @@ EXPIRATIONS = ["15 сек", "30 сек", "1 мин", "3 мин", "5 мин"]
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-# Состояние пользователей и автосигнала
 user_state = {}
 auto_signal_enabled = True
 session_stats = {"total": 0, "up": 0, "down": 0, "last_auto_ts": 0}
-
-# Хранилище 15-секундных свечей для каждой пары: deque из dict(o, h, l, c, ts)
 candles_15s = {pair: deque(maxlen=120) for pair in PAIRS}
 last_prices = {}
 
@@ -43,7 +40,6 @@ def get_user_cfg(chat_id):
     return user_state[chat_id]
 
 
-# ================= СБОР ТИКОВ И ПОСТРОЕНИЕ 15-СЕК СВЕЧЕЙ =================
 def fetch_live_price(yahoo_symbol):
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?interval=1m&range=1d"
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -64,7 +60,6 @@ def fetch_1m_closes(yahoo_symbol, limit=40):
 
 
 def candle_aggregator_loop():
-    """Каждые 15 секунд формирует новую свечу S15 по всем валютным парам."""
     while True:
         bucket_start = int(time.time() // 15) * 15
         ticks = {pair: [] for pair in PAIRS}
@@ -81,17 +76,15 @@ def candle_aggregator_loop():
 
         for pair, plist in ticks.items():
             if plist:
-                candle = {
+                candles_15s[pair].append({
                     "o": plist[0],
                     "h": max(plist),
                     "l": min(plist),
                     "c": plist[-1],
                     "ts": bucket_start,
-                }
-                candles_15s[pair].append(candle)
+                })
 
 
-# ================= ИНДИКАТОРЫ И АНАЛИЗ =================
 def calc_ema(values, period):
     if len(values) < period:
         return sum(values) / len(values)
@@ -165,7 +158,6 @@ def analyze_pair(pair, expiration, is_auto=False):
     score = 0
     reasons = []
 
-    # 1. Тренд и веер скользящих средних
     if ema_fast > ema_slow > ema_trend:
         score += 2
         reasons.append("Восходящий веер EMA (6 > 14 > 26)")
@@ -179,7 +171,6 @@ def analyze_pair(pair, expiration, is_auto=False):
         score -= 1
         reasons.append("Локальный толчок вниз (EMA6 < EMA14)")
 
-    # 2. RSI
     if rsi < 32:
         score += 2
         reasons.append(f"RSI {rsi:.1f} — зона перепроданности, возможен отскок вверх")
@@ -193,7 +184,6 @@ def analyze_pair(pair, expiration, is_auto=False):
         score -= 1
         reasons.append(f"RSI {rsi:.1f} — преимущество продавцов")
 
-    # 3. Структура свечи S15 и тени
     if lower_wick > abs(body) * 1.5 and lower_wick / full_range > 0.45:
         score += 1
         reasons.append("Выраженная нижняя тень S15 — покупатели удержали уровень")
@@ -242,9 +232,7 @@ def record_signal_stat(dir_code):
         session_stats[dir_code] += 1
 
 
-# ================= АВТОСИГНАЛ РАЗ В 10 МИНУТ =================
 def pick_best_auto_signal(preferred_pair, expiration):
-    # Сначала проверяем выбранную пару
     try:
         txt, code = analyze_pair(preferred_pair, expiration, is_auto=True)
         if code in ("up", "down"):
@@ -252,7 +240,6 @@ def pick_best_auto_signal(preferred_pair, expiration):
     except Exception:
         pass
 
-    # Если по выбранной паре флэт — ищем лучший импульс среди остальных
     for pair in PAIRS:
         if pair == preferred_pair:
             continue
@@ -263,13 +250,10 @@ def pick_best_auto_signal(preferred_pair, expiration):
         except Exception:
             pass
 
-    # Если везде тихо — возвращаем отчёт по выбранной паре
-    txt, code = analyze_pair(preferred_pair, expiration, is_auto=True)
-    return txt, code
+    return analyze_pair(preferred_pair, expiration, is_auto=True)
 
 
 def auto_signal_loop():
-    """Каждые 10 минут отправляет автосигнал в чат пользователя."""
     while True:
         time.sleep(AUTO_SIGNAL_INTERVAL)
         if not auto_signal_enabled:
@@ -285,7 +269,6 @@ def auto_signal_loop():
             pass
 
 
-# ================= КЛАВИАТУРЫ =================
 def build_main_keyboard(chat_id):
     cfg = get_user_cfg(chat_id)
     auto_badge = "🔔 Авто: 10м ВКЛ" if auto_signal_enabled else "🔕 Авто: ВЫКЛ"
@@ -316,155 +299,5 @@ def build_pairs_inline():
 def build_exp_inline():
     markup = types.InlineKeyboardMarkup(row_width=3)
     buttons = [types.InlineKeyboardButton(e, callback_data=f"exp:{e}") for e in EXPIRATIONS]
-    markup.add(*buttons)
-    return markup
-
-
-# ================= ОБРАБОТЧИКИ КОМАНД И КНОПОК =================
-@bot.message_handler(commands=["start", "help"])
-def cmd_start(message):
-    cfg = get_user_cfg(message.chat.id)
-    bot.send_message(
-        message.chat.id,
-        f"✨ <b>Торговый ассистент запущен!</b>\n\n"
-        f"• График: <b>Японские свечи 15 сек (S15)</b>\n"
-        f"• Валютная пара: <b>{cfg['pair']}</b>\n"
-        f"• Интервал ставки: <b>{cfg['exp']}</b>\n"
-        f"• Автосигнал: <b>каждые 10 минут</b>\n\n"
-        f"Настрой пару и экспирацию или запроси сигнал прямо сейчас 👇",
-        reply_markup=build_main_keyboard(message.chat.id),
-    )
-
-
-@bot.message_handler(func=lambda m: m.text == "💱 Выбрать валюту")
-def choose_pair(message):
-    bot.send_message(message.chat.id, "💱 <b>Выберите валютную пару:</b>", reply_markup=build_pairs_inline())
-
-
-@bot.message_handler(func=lambda m: m.text == "⏱ Интервал ставки")
-def choose_exp(message):
-    bot.send_message(message.chat.id, "⏱ <b>Выберите время экспирации:</b>", reply_markup=build_exp_inline())
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("pair:"))
-def on_pair_selected(call):
-    pair = call.data.split(":", 1)[1]
-    cfg = get_user_cfg(call.message.chat.id)
-    cfg["pair"] = pair
-    bot.answer_callback_query(call.id, f"Пара: {pair}")
-    bot.send_message(
-        call.message.chat.id,
-        f"✅ Выбрана пара <b>{pair}</b>\n⏱ Интервал ставки: <b>{cfg['exp']}</b>",
-        reply_markup=build_main_keyboard(call.message.chat.id),
-    )
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("exp:"))
-def on_exp_selected(call):
-    exp = call.data.split(":", 1)[1]
-    cfg = get_user_cfg(call.message.chat.id)
-    cfg["exp"] = exp
-    bot.answer_callback_query(call.id, f"Интервал: {exp}")
-    bot.send_message(
-        call.message.chat.id,
-        f"✅ Установлен интервал <b>{exp}</b>\n💱 Пара: <b>{cfg['pair']}</b>",
-        reply_markup=build_main_keyboard(call.message.chat.id),
-    )
-
-
-@bot.message_handler(func=lambda m: m.text and m.text.startswith(("🔔 Авто:", "🔕 Авто:")))
-def toggle_auto_signal(message):
-    global auto_signal_enabled
-    auto_signal_enabled = not auto_signal_enabled
-    status_txt = (
-        "🔔 <b>Автосигнал включён!</b> Буду присылать сигнал каждые 10 минут."
-        if auto_signal_enabled
-        else "🔕 <b>Автосигнал на паузе.</b> Ручные кнопки продолжают работать."
-    )
-    bot.send_message(message.chat.id, status_txt, reply_markup=build_main_keyboard(message.chat.id))
-
-
-@bot.message_handler(func=lambda m: m.text == "🕯 Свечи S15")
-def status_s15(message):
-    lines = ["🕯 <b>Состояние 15-секундных свечей (S15):</b>\n"]
-    for pair in PAIRS:
-        cnt = len(candles_15s[pair])
-        lp = last_prices.get(pair)
-        p_str = f"{lp:.5f}" if lp else "синхронизация..."
-        lines.append(f"• <b>{pair}</b> — <code>{cnt}</code> свечей | <code>{p_str}</code>")
-    bot.send_message(message.chat.id, "\n".join(lines))
-
-
-@bot.message_handler(func=lambda m: m.text == "📊 Сводка")
-def show_summary(message):
-    cfg = get_user_cfg(message.chat.id)
-    if session_stats["last_auto_ts"]:
-        mins_ago = max(0, int((time.time() - session_stats["last_auto_ts"]) // 60))
-        last_auto_str = f"{mins_ago} мин назад"
-    else:
-        last_auto_str = "ещё не отправлялся (ждём первый цикл 10 мин)"
-
-    text = (
-        f"📊 <b>Сводка работы бота</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Текущая пара: <b>{cfg['pair']}</b>\n"
-        f"• Интервал ставки: <b>{cfg['exp']}</b>\n"
-        f"• Автосигнал (10 мин): <b>{'Включён' if auto_signal_enabled else 'Выключен'}</b>\n"
-        f"• Последний автосигнал: <i>{last_auto_str}</i>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Выдано сигналов: <b>{session_stats['total']}</b>\n"
-        f"  — 🟢 ВВЕРХ: <b>{session_stats['up']}</b>\n"
-        f"  — 🔴 ВНИЗ: <b>{session_stats['down']}</b>"
-    )
-    bot.send_message(message.chat.id, text)
-
-
-@bot.message_handler(func=lambda m: m.text == "🔥 Лучший сигнал сейчас")
-def scan_all_pairs(message):
-    cfg = get_user_cfg(message.chat.id)
-    wait_msg = bot.send_message(message.chat.id, "🔎 Ищу самый сильный сигнал по 8 парам на S15...")
-    best_report = None
-    best_code = "wait"
-
-    for pair in PAIRS:
-        try:
-            txt, code = analyze_pair(pair, cfg["exp"], is_auto=False)
-            if code in ("up", "down"):
-                best_report = txt
-                best_code = code
-                break
-        except Exception:
-            pass
-
-    bot.delete_message(message.chat.id, wait_msg.message_id)
-    if best_report:
-        record_signal_stat(best_code)
-        bot.send_message(message.chat.id, best_report)
-    else:
-        bot.send_message(
-            message.chat.id,
-            "🟡 Сейчас по всем парам на S15 спокойный рынок без чёткого перевеса. Загляни через полминуты.",
-        )
-
-
-@bot.message_handler(func=lambda m: m.text and m.text.startswith("🚀 Сигнал"))
-def single_signal(message):
-    cfg = get_user_cfg(message.chat.id)
-    try:
-        report, dir_code = analyze_pair(cfg["pair"], cfg["exp"], is_auto=False)
-        record_signal_stat(dir_code)
-        bot.send_message(message.chat.id, report, reply_markup=build_main_keyboard(message.chat.id))
-    except Exception as e:
-        bot.send_message(message.chat.id, f"⚠️ Не удалось получить котировки: {e}")
-
-
-# ================= HEALTH-СЕРВЕР ДЛЯ ОБЛАКА =================
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def log_message(self, format, *args):
-
-        
+    markup.add(*
+    
