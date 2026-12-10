@@ -1,537 +1,470 @@
 import os
 import time
 import threading
-import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections import deque
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
 import telebot
 from telebot import types
 
-# === НАСТРОЙКИ ===
-BOT_TOKEN = "8840707429:AAFYUbZK9vJ0p0M0MK9uIRsJ5XQmpr9Lm3M"
-CHAT_ID = 7120490255
+# ================= НАСТРОЙКИ =================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8840707429:AAFYUbZK9vJ0p0M0MK9uIRsJ5XQmpr9Lm3M")
+ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "7120490255"))
+AUTO_SIGNAL_INTERVAL = 600  # 10 минут в секундах
 
-SYMBOL = "AUDUSD=X"
-INTERVAL = "1m"
-CHECK_EVERY = 30
-WEB_PORT = int(os.environ.get("PORT", "8080"))
+PAIRS = {
+    "AUD/USD": "AUDUSD=X",
+    "EUR/USD": "EURUSD=X",
+    "GBP/USD": "GBPUSD=X",
+    "USD/JPY": "USDJPY=X",
+    "USD/CAD": "USDCHF=X",
+    "EUR/JPY": "EURJPY=X",
+    "GBP/JPY": "GBPJPY=X",
+    "AUD/JPY": "AUDJPY=X",
+}
 
-bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
-auto_mode = True
-last_alert_state = None
-scan_counter = 0
-state_lock = threading.Lock()
+EXPIRATIONS = ["15 сек", "30 сек", "1 мин", "3 мин", "5 мин"]
 
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"OK")
+# Состояние пользователей и автосигнала
+user_state = {}
+auto_signal_enabled = True
+session_stats = {"total": 0, "up": 0, "down": 0, "last_auto_ts": 0}
 
-    def log_message(self, format, *args):
-        return
-
-
-def start_health_server():
-    server = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), HealthHandler)
-    server.serve_forever()
+# Хранилище 15-секундных свечей для каждой пары: deque из dict(o, h, l, c, ts)
+candles_15s = {pair: deque(maxlen=120) for pair in PAIRS}
+last_prices = {}
 
 
-def main_keyboard():
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.row(
-        types.KeyboardButton("📊 Полный разбор"),
-        types.KeyboardButton("⚡ Быстрый сигнал"),
-    )
-    kb.row(
-        types.KeyboardButton("🎯 Уровни и зоны"),
-        types.KeyboardButton("📰 Инфо из сети"),
-    )
-    kb.row(
-        types.KeyboardButton("🔄 Авто: Вкл/Выкл"),
-        types.KeyboardButton("❓ Справка"),
-    )
-    return kb
+def get_user_cfg(chat_id):
+    if chat_id not in user_state:
+        user_state[chat_id] = {"pair": "EUR/USD", "exp": "1 мин"}
+    return user_state[chat_id]
 
 
-def sma(values, period):
+# ================= СБОР ТИКОВ И ПОСТРОЕНИЕ 15-СЕК СВЕЧЕЙ =================
+def fetch_live_price(yahoo_symbol):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?interval=1m&range=1d"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    r = requests.get(url, headers=headers, timeout=5)
+    data = r.json()
+    meta = data["chart"]["result"][0]["meta"]
+    return float(meta["regularMarketPrice"])
+
+
+def fetch_1m_closes(yahoo_symbol, limit=40):
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yahoo_symbol}?interval=1m&range=1d"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    r = requests.get(url, headers=headers, timeout=6)
+    data = r.json()
+    res = data["chart"]["result"][0]
+    closes = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
+    return closes[-limit:]
+
+
+def candle_aggregator_loop():
+    """Каждые 15 секунд формирует новую свечу S15 по всем валютным парам."""
+    while True:
+        bucket_start = int(time.time() // 15) * 15
+        ticks = {pair: [] for pair in PAIRS}
+
+        while int(time.time() // 15) * 15 == bucket_start:
+            for pair, sym in PAIRS.items():
+                try:
+                    price = fetch_live_price(sym)
+                    ticks[pair].append(price)
+                    last_prices[pair] = price
+                except Exception:
+                    pass
+            time.sleep(2.5)
+
+        for pair, plist in ticks.items():
+            if plist:
+                candle = {
+                    "o": plist[0],
+                    "h": max(plist),
+                    "l": min(plist),
+                    "c": plist[-1],
+                    "ts": bucket_start,
+                }
+                candles_15s[pair].append(candle)
+
+
+# ================= ИНДИКАТОРЫ И АНАЛИЗ =================
+def calc_ema(values, period):
     if len(values) < period:
-        return None
-    out = [None] * len(values)
-    running_sum = sum(values[:period])
-    out[period - 1] = running_sum / period
-    for i in range(period, len(values)):
-        running_sum += values[i] - values[i - period]
-        out[i] = running_sum / period
-    return out
+        return sum(values) / len(values)
+    k = 2 / (period + 1)
+    ema = sum(values[:period]) / period
+    for v in values[period:]:
+        ema = v * k + ema * (1 - k)
+    return ema
 
 
-def ema(values, period):
-    if len(values) < period:
-        return None
-    k = 2.0 / (period + 1)
-    out = [None] * len(values)
-    seed = sum(values[:period]) / period
-    out[period - 1] = seed
-    prev = seed
-    for i in range(period, len(values)):
-        val = (values[i] - prev) * k + prev
-        out[i] = val
-        prev = val
-    return out
-
-
-def calc_rsi(closes, period=14):
-    if len(closes) <= period:
-        return None
-    gains = []
-    losses = []
-    for i in range(1, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(diff if diff > 0 else 0.0)
-        losses.append(-diff if diff < 0 else 0.0)
-
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-
+def calc_rsi(values, period=14):
+    if len(values) < period + 1:
+        return 50.0
+    gains, losses = [], []
+    for i in range(-period, 0):
+        diff = values[i] - values[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
     if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def fetch_market_data():
-    ts_bust = int(time.time())
-    endpoints = [
-        f"https://query1.finance.yahoo.com/v8/finance/chart/{SYMBOL}?_={ts_bust}",
-        f"https://query2.finance.yahoo.com/v8/finance/chart/{SYMBOL}?_={ts_bust}",
-    ]
-    params = {"range": "1d", "interval": INTERVAL}
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Cache-Control": "no-cache",
-    }
+def analyze_pair(pair, expiration, is_auto=False):
+    sym = PAIRS[pair]
+    s15 = list(candles_15s[pair])
 
-    last_err = None
-    for _ in range(2):
-        for url in endpoints:
-            try:
-                resp = requests.get(url, params=params, headers=headers, timeout=8)
-                resp.raise_for_status()
-                data = resp.json()
-                result = data.get("chart", {}).get("result")
-                if not result:
-                    continue
+    if len(s15) >= 20:
+        closes = [c["c"] for c in s15]
+        ranges = [max(c["h"] - c["l"], 1e-8) for c in s15]
+        last_c = s15[-1]
+        prev_c = s15[-2]
+        source_label = f"Свечи S15 ({len(s15)} шт.)"
+    else:
+        closes = fetch_1m_closes(sym, limit=35)
+        if s15:
+            closes.extend([c["c"] for c in s15])
+        ranges = [abs(closes[i] - closes[i - 1]) for i in range(1, len(closes))] or [1e-5]
+        last_c = s15[-1] if s15 else {
+            "o": closes[-2],
+            "h": max(closes[-2:]),
+            "l": min(closes[-2:]),
+            "c": closes[-1],
+        }
+        prev_c = s15[-2] if len(s15) >= 2 else {"o": closes[-3], "c": closes[-2]}
+        source_label = f"Свечи S15 ({len(s15)}/20) + поток 1m"
 
-                quote = result[0].get("indicators", {}).get("quote", [{}])[0]
-                raw_closes = quote.get("close", [])
-                raw_highs = quote.get("high", [])
-                raw_lows = quote.get("low", [])
+    price = closes[-1]
+    ema_fast = calc_ema(closes, 6)
+    ema_slow = calc_ema(closes, 14)
+    ema_trend = calc_ema(closes, 26)
+    rsi = calc_rsi(closes, 9 if expiration in ("15 сек", "30 сек") else 14)
 
-                closes, highs, lows = [], [], []
-                for idx, c_val in enumerate(raw_closes):
-                    if c_val is not None:
-                        c_f = float(c_val)
-                        h_f = (
-                            float(raw_highs[idx])
-                            if idx < len(raw_highs) and raw_highs[idx] is not None
-                            else c_f
-                        )
-                        l_f = (
-                            float(raw_lows[idx])
-                            if idx < len(raw_lows) and raw_lows[idx] is not None
-                            else c_f
-                        )
-                        closes.append(c_f)
-                        highs.append(h_f)
-                        lows.append(l_f)
+    body = last_c["c"] - last_c["o"]
+    full_range = max(last_c["h"] - last_c["l"], 1e-8)
+    avg_range = sum(ranges[-12:]) / max(len(ranges[-12:]), 1)
+    upper_wick = last_c["h"] - max(last_c["o"], last_c["c"])
+    lower_wick = min(last_c["o"], last_c["c"]) - last_c["l"]
 
-                if len(closes) >= 35:
-                    return closes, highs, lows
-            except Exception as e:
-                last_err = e
-        time.sleep(0.5)
+    vol_ratio = full_range / max(avg_range, 1e-8)
+    if vol_ratio >= 1.35:
+        vol_label = "Высокая (активный импульс)"
+    elif vol_ratio >= 0.7:
+        vol_label = "Рабочая"
+    else:
+        vol_label = "Низкая (спокойный рынок)"
 
-    raise RuntimeError(f"Не удалось получить свечи из сети ({last_err})")
+    score = 0
+    reasons = []
+
+    # 1. Тренд и веер скользящих средних
+    if ema_fast > ema_slow > ema_trend:
+        score += 2
+        reasons.append("Восходящий веер EMA (6 > 14 > 26)")
+    elif ema_fast < ema_slow < ema_trend:
+        score -= 2
+        reasons.append("Нисходящий веер EMA (6 < 14 < 26)")
+    elif ema_fast > ema_slow:
+        score += 1
+        reasons.append("Локальный толчок вверх (EMA6 > EMA14)")
+    else:
+        score -= 1
+        reasons.append("Локальный толчок вниз (EMA6 < EMA14)")
+
+    # 2. RSI
+    if rsi < 32:
+        score += 2
+        reasons.append(f"RSI {rsi:.1f} — зона перепроданности, возможен отскок вверх")
+    elif rsi > 68:
+        score -= 2
+        reasons.append(f"RSI {rsi:.1f} — зона перекупленности, возможен откат вниз")
+    elif rsi > 54:
+        score += 1
+        reasons.append(f"RSI {rsi:.1f} — преимущество покупателей")
+    elif rsi < 46:
+        score -= 1
+        reasons.append(f"RSI {rsi:.1f} — преимущество продавцов")
+
+    # 3. Структура свечи S15 и тени
+    if lower_wick > abs(body) * 1.5 and lower_wick / full_range > 0.45:
+        score += 1
+        reasons.append("Выраженная нижняя тень S15 — покупатели удержали уровень")
+    elif upper_wick > abs(body) * 1.5 and upper_wick / full_range > 0.45:
+        score -= 1
+        reasons.append("Выраженная верхняя тень S15 — продавцы сбили рост")
+
+    if body > 0 and prev_c["c"] > prev_c["o"]:
+        score += 1
+        reasons.append("Серия из двух бычьих свечей S15")
+    elif body < 0 and prev_c["c"] < prev_c["o"]:
+        score -= 1
+        reasons.append("Серия из двух медвежьих свечей S15")
+
+    if score >= 2:
+        direction = "🟢 ВВЕРХ (CALL)"
+        dir_code = "up"
+    elif score <= -2:
+        direction = "🔴 ВНИЗ (PUT)"
+        dir_code = "down"
+    else:
+        direction = "🟡 ВЫЖДАТЬ (сигнал слабый)"
+        dir_code = "wait"
+
+    confidence = min(95, 54 + abs(score) * 8)
+    header = "⏰ <b>АВТОСИГНАЛ (раз в 10 мин)</b>\n" if is_auto else ""
+
+    text = (
+        f"{header}"
+        f"✨ <b>{pair}</b>  |  ⏱ <b>{expiration}</b>\n"
+        f"🕯 <i>{source_label}</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 <b>Направление:</b> {direction}\n"
+        f"⚡ <b>Уверенность:</b> <b>{confidence}%</b>\n"
+        f"💵 <b>Котировка:</b> <code>{price:.5f}</code>\n"
+        f"📊 <b>RSI:</b> <code>{rsi:.1f}</code>  •  <b>Волатильность:</b> {vol_label}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💡 <b>Что на графике:</b>\n• " + "\n• ".join(reasons)
+    )
+    return text, dir_code
 
 
-def fetch_web_headlines(limit=3):
-    ts_bust = int(time.time())
-    rss_urls = [
-        f"https://feeds.marketwatch.com/marketwatch/marketpulse/?_={ts_bust}",
-        f"https://www.fxstreet.com/rss/news?_={ts_bust}",
-    ]
-    headers = {"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"}
-    headlines = []
+def record_signal_stat(dir_code):
+    if dir_code in ("up", "down"):
+        session_stats["total"] += 1
+        session_stats[dir_code] += 1
 
-    for url in rss_urls:
+
+# ================= АВТОСИГНАЛ РАЗ В 10 МИНУТ =================
+def pick_best_auto_signal(preferred_pair, expiration):
+    # Сначала проверяем выбранную пару
+    try:
+        txt, code = analyze_pair(preferred_pair, expiration, is_auto=True)
+        if code in ("up", "down"):
+            return txt, code
+    except Exception:
+        pass
+
+    # Если по выбранной паре флэт — ищем лучший импульс среди остальных
+    for pair in PAIRS:
+        if pair == preferred_pair:
+            continue
         try:
-            resp = requests.get(url, headers=headers, timeout=7)
-            resp.raise_for_status()
-            root = ET.fromstring(resp.content)
-            for item in root.findall(".//item"):
-                title_el = item.find("title")
-                if title_el is not None and title_el.text:
-                    title = title_el.text.strip()
-                    low_t = title.lower()
-                    if any(
-                        k in low_t
-                        for k in (
-                            "aud",
-                            "usd",
-                            "dollar",
-                            "fed",
-                            "rba",
-                            "forex",
-                            "rate",
-                            "inflation",
-                        )
-                    ):
-                        if title not in headlines:
-                            headlines.append(title)
-                    if len(headlines) >= limit:
-                        break
-            if len(headlines) >= limit:
-                break
+            txt, code = analyze_pair(pair, expiration, is_auto=True)
+            if code in ("up", "down"):
+                return txt, code
         except Exception:
+            pass
+
+    # Если везде тихо — возвращаем отчёт по выбранной паре
+    txt, code = analyze_pair(preferred_pair, expiration, is_auto=True)
+    return txt, code
+
+
+def auto_signal_loop():
+    """Каждые 10 минут отправляет автосигнал в чат пользователя."""
+    while True:
+        time.sleep(AUTO_SIGNAL_INTERVAL)
+        if not auto_signal_enabled:
             continue
 
-    return headlines
-
-
-def compute_metrics(closes, highs, lows):
-    jaw = sma(closes, 13)
-    teeth = sma(closes, 8)
-    lips = sma(closes, 5)
-
-    ema12 = ema(closes, 12)
-    ema26 = ema(closes, 26)
-    if not ema12 or not ema26 or ema26[-1] is None:
-        return None, "Недостаточно данных для MACD."
-
-    macd_line = [
-        (a - b) if (a is not None and b is not None) else None
-        for a, b in zip(ema12, ema26)
-    ]
-    valid_macd = [x for x in macd_line if x is not None]
-    sig_line = ema(valid_macd, 9)
-    if not sig_line or sig_line[-1] is None:
-        return None, "Недостаточно данных для сигнальной линии MACD."
-
-    rsi_val = calc_rsi(closes, 14)
-    if rsi_val is None:
-        return None, "Недостаточно данных для RSI."
-
-    c = closes[-1]
-    c_5 = closes[-6] if len(closes) >= 6 else closes[-2]
-    move_5 = c - c_5
-
-    j, t, l = jaw[-1], teeth[-1], lips[-1]
-    m, s = valid_macd[-1], sig_line[-1]
-    m_prev = valid_macd[-2] if len(valid_macd) >= 2 else m
-    s_prev = sig_line[-2] if len(sig_line) >= 2 else s
-    hist_now = m - s
-    hist_prev = m_prev - s_prev
-
-    recent_high = max(highs[-20:])
-    recent_low = min(lows[-20:])
-    range_20 = recent_high - recent_low
-    range_pips = range_20 * 10000
-    spread = max(j, t, l) - min(j, t, l)
-
-    if range_20 > 0:
-        pos_pct = ((c - recent_low) / range_20) * 100.0
-    else:
-        pos_pct = 50.0
-
-    if spread < 0.00015:
-        ma_state = "сжаты / боковик"
-    elif l > t > j:
-        ma_state = "веер вверх (5 > 8 > 13)"
-    elif l < t < j:
-        ma_state = "веер вниз (5 < 8 < 13)"
-    else:
-        ma_state = "переход / пересечение"
-
-    if rsi_val >= 70:
-        rsi_note = "перекупленность (высокий риск отката)"
-        rsi_zone = "HIGH"
-    elif rsi_val <= 30:
-        rsi_note = "перепроданность (возможен отскок)"
-        rsi_zone = "LOW"
-    else:
-        rsi_note = "рабочая зона"
-        rsi_zone = "MID"
-
-    up_pts = 0
-    if l > t > j:
-        up_pts += 1
-    if m > s:
-        up_pts += 1
-    if hist_now > hist_prev:
-        up_pts += 1
-    if 48 < rsi_val < 72:
-        up_pts += 1
-    if spread >= 0.00015:
-        up_pts += 1
-
-    dn_pts = 0
-    if l < t < j:
-        dn_pts += 1
-    if m < s:
-        dn_pts += 1
-    if hist_now < hist_prev:
-        dn_pts += 1
-    if 28 < rsi_val < 52:
-        dn_pts += 1
-    if spread >= 0.00015:
-        dn_pts += 1
-
-    if spread < 0.00015:
-        sig_type = "FLAT"
-        verdict = "⏸ ФЛЭТ — лучше пропустить"
-        action_tip = "Рынок зажат, скользящие рядом — много ложных дёрганий."
-    elif up_pts >= 4 and rsi_val < 72:
-        sig_type = "UP"
-        verdict = f"🟢 ИМПУЛЬС ВВЕРХ ({up_pts}/5)"
-        action_tip = "Тренд и импульс на стороне роста, но смотри на сопротивление сверху."
-    elif dn_pts >= 4 and rsi_val > 28:
-        sig_type = "DOWN"
-        verdict = f"🔴 ИМПУЛЬС ВНИЗ ({dn_pts}/5)"
-        action_tip = "Тренд и импульс на стороне снижения, следи за поддержкой снизу."
-    else:
-        sig_type = "WAIT"
-        verdict = f"⏳ НЕОПРЕДЕЛЁННОСТЬ (UP {up_pts}/5 | DN {dn_pts}/5)"
-        action_tip = "Сигналы противоречат друг другу — лучше дождаться чёткого перевеса."
-
-    return {
-        "price": c,
-        "move_5": move_5,
-        "recent_high": recent_high,
-        "recent_low": recent_low,
-        "range_pips": range_pips,
-        "pos_pct": pos_pct,
-        "ma_state": ma_state,
-        "macd_above": m > s,
-        "hist_growing": hist_now > hist_prev,
-        "rsi": rsi_val,
-        "rsi_note": rsi_note,
-        "rsi_zone": rsi_zone,
-        "up_pts": up_pts,
-        "dn_pts": dn_pts,
-        "sig_type": sig_type,
-        "verdict": verdict,
-        "action_tip": action_tip,
-        "price_bucket": round(c, 4),
-    }, None
-
-
-def build_analysis(mode="full"):
-    global scan_counter
-    with state_lock:
-        scan_counter += 1
-        current_scan = scan_counter
-
-    now_str = time.strftime("%H:%M:%S")
-
-    try:
-        closes, highs, lows = fetch_market_data()
-    except Exception as e:
-        return "ERROR", f"⚠️ Ошибка получения данных [{now_str} #{current_scan}]:\n{e}", None, None
-
-    info, err = compute_metrics(closes, highs, lows)
-    if err:
-        return "ERROR", f"⚠️ [{now_str} #{current_scan}] {err}", None, None
-
-    if mode == "fast":
-        msg = (
-            f"⚡ БЫСТРЫЙ СИГНАЛ • AUD/USD ({INTERVAL})\n"
-            f"🕒 [{now_str}] • Проверка #{current_scan}\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"• Цена: {info['price']:.5f} (за 5 свечей: {info['move_5']:+.5f})\n"
-            f"• Итог: {info['verdict']}\n"
-            f"• RSI (14): {info['rsi']:.1f} ({info['rsi_note']})\n"
-            f"• Скользящие: {info['ma_state']}\n"
-            f"• Диапазон 20: {info['recent_low']:.5f} — {info['recent_high']:.5f}"
-        )
-        return info["sig_type"], msg, info["price_bucket"], info["rsi_zone"]
-
-    if mode == "levels":
-        msg = (
-            f"🎯 УРОВНИ И ЗОНЫ • AUD/USD ({INTERVAL})\n"
-            f"🕒 [{now_str}] • Проверка #{current_scan}\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"• Текущая цена: {info['price']:.5f}\n"
-            f"• Сопротивление (хай 20): {info['recent_high']:.5f}\n"
-            f"• Поддержка (лоу 20): {info['recent_low']:.5f}\n"
-            f"• Ширина диапазона: {info['range_pips']:.1f} п.\n"
-            f"• Положение в диапазоне: {info['pos_pct']:.0f}%\n"
-            f"• Зона RSI (14): {info['rsi']:.1f} — {info['rsi_note']}\n\n"
-            f"💡 Подсказка: чем ближе цена к 100% диапазона и RSI ≥ 70, "
-            f"тем выше риск остановки или отката; у 0% и RSI ≤ 30 — возможен отскок."
-        )
-        return info["sig_type"], msg, info["price_bucket"], info["rsi_zone"]
-
-    macd_line_txt = "выше сигнальной" if info["macd_above"] else "ниже сигнальной"
-    hist_txt = "импульс усиливается" if info["hist_growing"] else "импульс ослабевает"
-
-    msg = (
-        f"📊 ПОЛНЫЙ РАЗБОР • AUD/USD ({INTERVAL})\n"
-        f"🕒 [{now_str}] • Проверка #{current_scan}\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"• Итог: {info['verdict']}\n"
-        f"• Цена: {info['price']:.5f} (за 5 свечей: {info['move_5']:+.5f})\n"
-        f"• Ориентиры (20 свечей): {info['recent_low']:.5f} — {info['recent_high']:.5f} ({info['range_pips']:.1f} п.)\n\n"
-        f"📌 Разбор индикаторов:\n"
-        f"1. Скользящие (5/8/13): {info['ma_state']}\n"
-        f"2. MACD: {macd_line_txt}, {hist_txt}\n"
-        f"3. RSI (14): {info['rsi']:.1f} — {info['rsi_note']}\n"
-        f"4. Оценка баллов: Вверх {info['up_pts']}/5 | Вниз {info['dn_pts']}/5\n\n"
-        f"💡 Вывод: {info['action_tip']}"
-    )
-    return info["sig_type"], msg, info["price_bucket"], info["rsi_zone"]
-
-
-def background_scanner():
-    global last_alert_state
-    while True:
+        cfg = get_user_cfg(ADMIN_CHAT_ID)
         try:
-            with state_lock:
-                is_auto = auto_mode
-            if is_auto:
-                sig_type, msg, price_bucket, rsi_zone = build_analysis(mode="fast")
-                state_now = (sig_type, price_bucket, rsi_zone)
-                with state_lock:
-                    prev_state = last_alert_state
-                if sig_type in ("UP", "DOWN") and state_now != prev_state:
-                    bot.send_message(
-                        CHAT_ID,
-                        f"🔔 АВТО-СИГНАЛ\n\n{msg}",
-                        reply_markup=main_keyboard(),
-                    )
-                    with state_lock:
-                        last_alert_state = state_now
-                elif sig_type in ("FLAT", "WAIT"):
-                    with state_lock:
-                        last_alert_state = None
-                elif sig_type == "ERROR":
-                    print(msg)
-        except Exception as e:
-            print("Ошибка в фоновом сканере:", e)
-        time.sleep(CHECK_EVERY)
+            report, dir_code = pick_best_auto_signal(cfg["pair"], cfg["exp"])
+            record_signal_stat(dir_code)
+            session_stats["last_auto_ts"] = int(time.time())
+            bot.send_message(ADMIN_CHAT_ID, report)
+        except Exception:
+            pass
 
 
-@bot.message_handler(commands=["start"])
+# ================= КЛАВИАТУРЫ =================
+def build_main_keyboard(chat_id):
+    cfg = get_user_cfg(chat_id)
+    auto_badge = "🔔 Авто: 10м ВКЛ" if auto_signal_enabled else "🔕 Авто: ВЫКЛ"
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row(types.KeyboardButton(f"🚀 Сигнал {cfg['pair']} ({cfg['exp']})"))
+    kb.row(
+        types.KeyboardButton("💱 Выбрать валюту"),
+        types.KeyboardButton("⏱ Интервал ставки"),
+    )
+    kb.row(
+        types.KeyboardButton("🔥 Лучший сигнал сейчас"),
+        types.KeyboardButton(auto_badge),
+    )
+    kb.row(
+        types.KeyboardButton("🕯 Свечи S15"),
+        types.KeyboardButton("📊 Сводка"),
+    )
+    return kb
+
+
+def build_pairs_inline():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    buttons = [types.InlineKeyboardButton(p, callback_data=f"pair:{p}") for p in PAIRS]
+    markup.add(*buttons)
+    return markup
+
+
+def build_exp_inline():
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    buttons = [types.InlineKeyboardButton(e, callback_data=f"exp:{e}") for e in EXPIRATIONS]
+    markup.add(*buttons)
+    return markup
+
+
+# ================= ОБРАБОТЧИКИ КОМАНД И КНОПОК =================
+@bot.message_handler(commands=["start", "help"])
 def cmd_start(message):
+    cfg = get_user_cfg(message.chat.id)
     bot.send_message(
         message.chat.id,
-        "🤖 Бот по AUD/USD готов к работе.\n\n"
-        "Все ответы обновляются в реальном времени с отметкой времени и номера проверки — "
-        "перезапускать скрипт каждый раз не нужно.\n\n"
-        "Выбери нужную кнопку в меню снизу 👇",
-        reply_markup=main_keyboard(),
+        f"✨ <b>Торговый ассистент запущен!</b>\n\n"
+        f"• График: <b>Японские свечи 15 сек (S15)</b>\n"
+        f"• Валютная пара: <b>{cfg['pair']}</b>\n"
+        f"• Интервал ставки: <b>{cfg['exp']}</b>\n"
+        f"• Автосигнал: <b>каждые 10 минут</b>\n\n"
+        f"Настрой пару и экспирацию или запроси сигнал прямо сейчас 👇",
+        reply_markup=build_main_keyboard(message.chat.id),
     )
 
 
-@bot.message_handler(commands=["help"])
-def cmd_help(message):
-    send_help(message.chat.id)
+@bot.message_handler(func=lambda m: m.text == "💱 Выбрать валюту")
+def choose_pair(message):
+    bot.send_message(message.chat.id, "💱 <b>Выберите валютную пару:</b>", reply_markup=build_pairs_inline())
 
 
-def send_help(chat_id):
-    help_text = (
-        "❓ СПРАВКА ПО ФУНКЦИЯМ БОТА\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "• 📊 Полный разбор — цена, движение за 5 свечей, диапазон 20 свечей, "
-        "состояние скользящих (5/8/13), MACD, RSI (14), баллы UP/DOWN и вывод.\n"
-        "• ⚡ Быстрый сигнал — короткая сводка по текущему импульсу и RSI.\n"
-        "• 🎯 Уровни и зоны — ближайшие хай/лоу за 20 свечей, ширина диапазона в пунктах, "
-        "позиция цены в % и зоны перекупленности/перепроданности.\n"
-        "• 📰 Инфо из сети — свежие рыночные заголовки по USD / AUD / ставкам / инфляции.\n"
-        "• 🔄 Авто: Вкл/Выкл — включает или выключает авто-уведомления при сильных импульсах "
-        "и смене ценовой/RSI зоны.\n"
-        "• ❓ Справка — эта подсказка."
+@bot.message_handler(func=lambda m: m.text == "⏱ Интервал ставки")
+def choose_exp(message):
+    bot.send_message(message.chat.id, "⏱ <b>Выберите время экспирации:</b>", reply_markup=build_exp_inline())
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("pair:"))
+def on_pair_selected(call):
+    pair = call.data.split(":", 1)[1]
+    cfg = get_user_cfg(call.message.chat.id)
+    cfg["pair"] = pair
+    bot.answer_callback_query(call.id, f"Пара: {pair}")
+    bot.send_message(
+        call.message.chat.id,
+        f"✅ Выбрана пара <b>{pair}</b>\n⏱ Интервал ставки: <b>{cfg['exp']}</b>",
+        reply_markup=build_main_keyboard(call.message.chat.id),
     )
-    bot.send_message(chat_id, help_text, reply_markup=main_keyboard())
 
 
-@bot.message_handler(func=lambda m: m.text == "📊 Полный разбор" or m.text == "/check")
-def handle_full(message):
-    _, text, _, _ = build_analysis(mode="full")
-    bot.send_message(message.chat.id, text, reply_markup=main_keyboard())
+@bot.callback_query_handler(func=lambda c: c.data.startswith("exp:"))
+def on_exp_selected(call):
+    exp = call.data.split(":", 1)[1]
+    cfg = get_user_cfg(call.message.chat.id)
+    cfg["exp"] = exp
+    bot.answer_callback_query(call.id, f"Интервал: {exp}")
+    bot.send_message(
+        call.message.chat.id,
+        f"✅ Установлен интервал <b>{exp}</b>\n💱 Пара: <b>{cfg['pair']}</b>",
+        reply_markup=build_main_keyboard(call.message.chat.id),
+    )
 
 
-@bot.message_handler(func=lambda m: m.text == "⚡ Быстрый сигнал" or m.text == "/fast")
-def handle_fast(message):
-    _, text, _, _ = build_analysis(mode="fast")
-    bot.send_message(message.chat.id, text, reply_markup=main_keyboard())
+@bot.message_handler(func=lambda m: m.text and m.text.startswith(("🔔 Авто:", "🔕 Авто:")))
+def toggle_auto_signal(message):
+    global auto_signal_enabled
+    auto_signal_enabled = not auto_signal_enabled
+    status_txt = (
+        "🔔 <b>Автосигнал включён!</b> Буду присылать сигнал каждые 10 минут."
+        if auto_signal_enabled
+        else "🔕 <b>Автосигнал на паузе.</b> Ручные кнопки продолжают работать."
+    )
+    bot.send_message(message.chat.id, status_txt, reply_markup=build_main_keyboard(message.chat.id))
 
 
-@bot.message_handler(func=lambda m: m.text == "🎯 Уровни и зоны" or m.text == "/levels")
-def handle_levels(message):
-    _, text, _, _ = build_analysis(mode="levels")
-    bot.send_message(message.chat.id, text, reply_markup=main_keyboard())
+@bot.message_handler(func=lambda m: m.text == "🕯 Свечи S15")
+def status_s15(message):
+    lines = ["🕯 <b>Состояние 15-секундных свечей (S15):</b>\n"]
+    for pair in PAIRS:
+        cnt = len(candles_15s[pair])
+        lp = last_prices.get(pair)
+        p_str = f"{lp:.5f}" if lp else "синхронизация..."
+        lines.append(f"• <b>{pair}</b> — <code>{cnt}</code> свечей | <code>{p_str}</code>")
+    bot.send_message(message.chat.id, "\n".join(lines))
 
 
-@bot.message_handler(func=lambda m: m.text == "📰 Инфо из сети" or m.text == "/news")
-def handle_news(message):
-    headlines = fetch_web_headlines(limit=3)
-    now_str = time.strftime("%H:%M:%S")
-    if not headlines:
+@bot.message_handler(func=lambda m: m.text == "📊 Сводка")
+def show_summary(message):
+    cfg = get_user_cfg(message.chat.id)
+    if session_stats["last_auto_ts"]:
+        mins_ago = max(0, int((time.time() - session_stats["last_auto_ts"]) // 60))
+        last_auto_str = f"{mins_ago} мин назад"
+    else:
+        last_auto_str = "ещё не отправлялся (ждём первый цикл 10 мин)"
+
+    text = (
+        f"📊 <b>Сводка работы бота</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Текущая пара: <b>{cfg['pair']}</b>\n"
+        f"• Интервал ставки: <b>{cfg['exp']}</b>\n"
+        f"• Автосигнал (10 мин): <b>{'Включён' if auto_signal_enabled else 'Выключен'}</b>\n"
+        f"• Последний автосигнал: <i>{last_auto_str}</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Выдано сигналов: <b>{session_stats['total']}</b>\n"
+        f"  — 🟢 ВВЕРХ: <b>{session_stats['up']}</b>\n"
+        f"  — 🔴 ВНИЗ: <b>{session_stats['down']}</b>"
+    )
+    bot.send_message(message.chat.id, text)
+
+
+@bot.message_handler(func=lambda m: m.text == "🔥 Лучший сигнал сейчас")
+def scan_all_pairs(message):
+    cfg = get_user_cfg(message.chat.id)
+    wait_msg = bot.send_message(message.chat.id, "🔎 Ищу самый сильный сигнал по 8 парам на S15...")
+    best_report = None
+    best_code = "wait"
+
+    for pair in PAIRS:
+        try:
+            txt, code = analyze_pair(pair, cfg["exp"], is_auto=False)
+            if code in ("up", "down"):
+                best_report = txt
+                best_code = code
+                break
+        except Exception:
+            pass
+
+    bot.delete_message(message.chat.id, wait_msg.message_id)
+    if best_report:
+        record_signal_stat(best_code)
+        bot.send_message(message.chat.id, best_report)
+    else:
         bot.send_message(
             message.chat.id,
-            f"📰 [{now_str}] Сейчас не удалось подтянуть свежие заголовки по USD/AUD из внешних лент.",
-            reply_markup=main_keyboard(),
+            "🟡 Сейчас по всем парам на S15 спокойный рынок без чёткого перевеса. Загляни через полминуты.",
         )
-        return
-    formatted = "\n".join(f"• {h}" for h in headlines)
-    bot.send_message(
-        message.chat.id,
-        f"📰 Свежие заголовки из сети [{now_str}]:\n\n{formatted}\n\n"
-        f"💡 Новости по ставкам ФРС/РБА и инфляции часто вызывают резкие импульсы на графике.",
-        reply_markup=main_keyboard(),
-    )
 
 
-@bot.message_handler(
-    func=lambda m: m.text == "🔄 Авто: Вкл/Выкл" or m.text in ("/auto_on", "/auto_off")
-)
-def handle_auto(message):
-    global auto_mode
-    with state_lock:
-        if message.text == "/auto_on":
-            auto_mode = True
-        elif message.text == "/auto_off":
-            auto_mode = False
-        else:
-            auto_mode = not auto_mode
-        status = "ВКЛЮЧЕНЫ ✅" if auto_mode else "ВЫКЛЮЧЕНЫ 🔕"
-
-    bot.send_message(
-        message.chat.id,
-        f"🔄 Авто-уведомления {status}.",
-        reply_markup=main_keyboard(),
-    )
+@bot.message_handler(func=lambda m: m.text and m.text.startswith("🚀 Сигнал"))
+def single_signal(message):
+    cfg = get_user_cfg(message.chat.id)
+    try:
+        report, dir_code = analyze_pair(cfg["pair"], cfg["exp"], is_auto=False)
+        record_signal_stat(dir_code)
+        bot.send_message(message.chat.id, report, reply_markup=build_main_keyboard(message.chat.id))
+    except Exception as e:
+        bot.send_message(message.chat.id, f"⚠️ Не удалось получить котировки: {e}")
 
 
-@bot.message_handler(func=lambda m: m.text == "❓ Справка")
-def handle_help_btn(message):
-    send_help(message.chat.id)
+# ================= HEALTH-СЕРВЕР ДЛЯ ОБЛАКА =================
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
 
+    def log_message(self, format, *args):
 
-if __name__ == "__main__":
-    print("Запуск фонового сканера и health-сервера...")
-    threading.Thread(target=start_health_server, daemon=True).start()
-    threading.Thread(target=background_scanner, daemon=True).start()
-    while True:
-        try:
-            bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
-        except Exception as e:
-            print("Перезапуск polling после сбоя:", e)
-            time.sleep(3)
-              
+        
