@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import threading
 from collections import deque
@@ -160,16 +161,16 @@ def analyze_pair(pair, expiration, is_auto=False):
 
     if ema_fast > ema_slow > ema_trend:
         score += 2
-        reasons.append("Восходящий веер EMA (6 > 14 > 26)")
+        reasons.append("Восходящий веер EMA (6 &gt; 14 &gt; 26)")
     elif ema_fast < ema_slow < ema_trend:
         score -= 2
-        reasons.append("Нисходящий веер EMA (6 < 14 < 26)")
+        reasons.append("Нисходящий веер EMA (6 &lt; 14 &lt; 26)")
     elif ema_fast > ema_slow:
         score += 1
-        reasons.append("Локальный толчок вверх (EMA6 > EMA14)")
+        reasons.append("Локальный толчок вверх (EMA6 &gt; EMA14)")
     else:
         score -= 1
-        reasons.append("Локальный толчок вниз (EMA6 < EMA14)")
+        reasons.append("Локальный толчок вниз (EMA6 &lt; EMA14)")
 
     if rsi < 32:
         score += 2
@@ -226,6 +227,15 @@ def analyze_pair(pair, expiration, is_auto=False):
     return text, dir_code
 
 
+def send_safe_message(chat_id, text, reply_markup=None):
+    try:
+        return bot.send_message(chat_id, text, reply_markup=reply_markup)
+    except Exception:
+        clean_text = re.sub(r"<[^>]+>", "", text)
+        clean_text = clean_text.replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
+        return bot.send_message(chat_id, clean_text, parse_mode=None, reply_markup=reply_markup)
+
+
 def record_signal_stat(dir_code):
     if dir_code in ("up", "down"):
         session_stats["total"] += 1
@@ -264,7 +274,7 @@ def auto_signal_loop():
             report, dir_code = pick_best_auto_signal(cfg["pair"], cfg["exp"])
             record_signal_stat(dir_code)
             session_stats["last_auto_ts"] = int(time.time())
-            bot.send_message(ADMIN_CHAT_ID, report)
+            send_safe_message(ADMIN_CHAT_ID, report)
         except Exception:
             pass
 
@@ -306,7 +316,7 @@ def build_exp_inline():
 @bot.message_handler(commands=["start", "help"])
 def cmd_start(message):
     cfg = get_user_cfg(message.chat.id)
-    bot.send_message(
+    send_safe_message(
         message.chat.id,
         f"✨ <b>Торговый ассистент запущен!</b>\n\n"
         f"• График: <b>Японские свечи 15 сек (S15)</b>\n"
@@ -320,12 +330,12 @@ def cmd_start(message):
 
 @bot.message_handler(func=lambda m: m.text == "💱 Выбрать валюту")
 def choose_pair(message):
-    bot.send_message(message.chat.id, "💱 <b>Выберите валютную пару:</b>", reply_markup=build_pairs_inline())
+    send_safe_message(message.chat.id, "💱 <b>Выберите валютную пару:</b>", reply_markup=build_pairs_inline())
 
 
 @bot.message_handler(func=lambda m: m.text == "⏱ Интервал ставки")
 def choose_exp(message):
-    bot.send_message(message.chat.id, "⏱ <b>Выберите время экспирации:</b>", reply_markup=build_exp_inline())
+    send_safe_message(message.chat.id, "⏱ <b>Выберите время экспирации:</b>", reply_markup=build_exp_inline())
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("pair:"))
@@ -334,7 +344,7 @@ def on_pair_selected(call):
     cfg = get_user_cfg(call.message.chat.id)
     cfg["pair"] = pair
     bot.answer_callback_query(call.id, f"Пара: {pair}")
-    bot.send_message(
+    send_safe_message(
         call.message.chat.id,
         f"✅ Выбрана пара <b>{pair}</b>\n⏱ Интервал ставки: <b>{cfg['exp']}</b>",
         reply_markup=build_main_keyboard(call.message.chat.id),
@@ -347,7 +357,7 @@ def on_exp_selected(call):
     cfg = get_user_cfg(call.message.chat.id)
     cfg["exp"] = exp
     bot.answer_callback_query(call.id, f"Интервал: {exp}")
-    bot.send_message(
+    send_safe_message(
         call.message.chat.id,
         f"✅ Установлен интервал <b>{exp}</b>\n💱 Пара: <b>{cfg['pair']}</b>",
         reply_markup=build_main_keyboard(call.message.chat.id),
@@ -363,7 +373,7 @@ def toggle_auto_signal(message):
         if auto_signal_enabled
         else "🔕 <b>Автосигнал на паузе.</b> Ручные кнопки продолжают работать."
     )
-    bot.send_message(message.chat.id, status_txt, reply_markup=build_main_keyboard(message.chat.id))
+    send_safe_message(message.chat.id, status_txt, reply_markup=build_main_keyboard(message.chat.id))
 
 
 @bot.message_handler(func=lambda m: m.text == "🕯 Свечи S15")
@@ -374,7 +384,7 @@ def status_s15(message):
         lp = last_prices.get(pair)
         p_str = f"{lp:.5f}" if lp else "синхронизация..."
         lines.append(f"• <b>{pair}</b> — <code>{cnt}</code> свечей | <code>{p_str}</code>")
-    bot.send_message(message.chat.id, "\n".join(lines))
+    send_safe_message(message.chat.id, "\n".join(lines))
 
 
 @bot.message_handler(func=lambda m: m.text == "📊 Сводка")
@@ -398,13 +408,13 @@ def show_summary(message):
         f"  — 🟢 ВВЕРХ: <b>{session_stats['up']}</b>\n"
         f"  — 🔴 ВНИЗ: <b>{session_stats['down']}</b>"
     )
-    bot.send_message(message.chat.id, text)
+    send_safe_message(message.chat.id, text)
 
 
 @bot.message_handler(func=lambda m: m.text == "🔥 Лучший сигнал сейчас")
 def scan_all_pairs(message):
     cfg = get_user_cfg(message.chat.id)
-    wait_msg = bot.send_message(message.chat.id, "🔎 Ищу самый сильный сигнал по 8 парам на S15...")
+    wait_msg = send_safe_message(message.chat.id, "🔎 Ищу самый сильный сигнал по 8 парам на S15...")
     best_report = None
     best_code = "wait"
 
@@ -418,12 +428,16 @@ def scan_all_pairs(message):
         except Exception:
             pass
 
-    bot.delete_message(message.chat.id, wait_msg.message_id)
+    try:
+        bot.delete_message(message.chat.id, wait_msg.message_id)
+    except Exception:
+        pass
+
     if best_report:
         record_signal_stat(best_code)
-        bot.send_message(message.chat.id, best_report)
+        send_safe_message(message.chat.id, best_report)
     else:
-        bot.send_message(
+        send_safe_message(
             message.chat.id,
             "🟡 Сейчас по всем парам на S15 спокойный рынок без чёткого перевеса. Загляни через полминуты.",
         )
@@ -434,10 +448,12 @@ def single_signal(message):
     cfg = get_user_cfg(message.chat.id)
     try:
         report, dir_code = analyze_pair(cfg["pair"], cfg["exp"], is_auto=False)
-        record_signal_stat(dir_code)
-        bot.send_message(message.chat.id, report, reply_markup=build_main_keyboard(message.chat.id))
     except Exception as e:
-        bot.send_message(message.chat.id, f"⚠️ Не удалось получить котировки: {e}")
+        send_safe_message(message.chat.id, f"⚠️ Не удалось получить котировки: {e}")
+        return
+
+    record_signal_stat(dir_code)
+    send_safe_message(message.chat.id, report, reply_markup=build_main_keyboard(message.chat.id))
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -461,9 +477,18 @@ if __name__ == "__main__":
     threading.Thread(target=candle_aggregator_loop, daemon=True).start()
     threading.Thread(target=auto_signal_loop, daemon=True).start()
 
+    try:
+        bot.remove_webhook()
+        time.sleep(2)
+    except Exception:
+        pass
+
     while True:
         try:
-            bot.infinity_polling(timeout=20, long_polling_timeout=20)
-        except Exception:
-            time.sleep(3)
-                          
+            bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=True)
+        except Exception as e:
+            if "409" in str(e):
+                time.sleep(8)
+            else:
+                time.sleep(3)
+    
