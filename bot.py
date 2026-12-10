@@ -299,5 +299,171 @@ def build_pairs_inline():
 def build_exp_inline():
     markup = types.InlineKeyboardMarkup(row_width=3)
     buttons = [types.InlineKeyboardButton(e, callback_data=f"exp:{e}") for e in EXPIRATIONS]
-    markup.add(*
-    
+    markup.add(*buttons)
+    return markup
+
+
+@bot.message_handler(commands=["start", "help"])
+def cmd_start(message):
+    cfg = get_user_cfg(message.chat.id)
+    bot.send_message(
+        message.chat.id,
+        f"✨ <b>Торговый ассистент запущен!</b>\n\n"
+        f"• График: <b>Японские свечи 15 сек (S15)</b>\n"
+        f"• Валютная пара: <b>{cfg['pair']}</b>\n"
+        f"• Интервал ставки: <b>{cfg['exp']}</b>\n"
+        f"• Автосигнал: <b>каждые 10 минут</b>\n\n"
+        f"Настрой пару и экспирацию или запроси сигнал прямо сейчас 👇",
+        reply_markup=build_main_keyboard(message.chat.id),
+    )
+
+
+@bot.message_handler(func=lambda m: m.text == "💱 Выбрать валюту")
+def choose_pair(message):
+    bot.send_message(message.chat.id, "💱 <b>Выберите валютную пару:</b>", reply_markup=build_pairs_inline())
+
+
+@bot.message_handler(func=lambda m: m.text == "⏱ Интервал ставки")
+def choose_exp(message):
+    bot.send_message(message.chat.id, "⏱ <b>Выберите время экспирации:</b>", reply_markup=build_exp_inline())
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("pair:"))
+def on_pair_selected(call):
+    pair = call.data.split(":", 1)[1]
+    cfg = get_user_cfg(call.message.chat.id)
+    cfg["pair"] = pair
+    bot.answer_callback_query(call.id, f"Пара: {pair}")
+    bot.send_message(
+        call.message.chat.id,
+        f"✅ Выбрана пара <b>{pair}</b>\n⏱ Интервал ставки: <b>{cfg['exp']}</b>",
+        reply_markup=build_main_keyboard(call.message.chat.id),
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("exp:"))
+def on_exp_selected(call):
+    exp = call.data.split(":", 1)[1]
+    cfg = get_user_cfg(call.message.chat.id)
+    cfg["exp"] = exp
+    bot.answer_callback_query(call.id, f"Интервал: {exp}")
+    bot.send_message(
+        call.message.chat.id,
+        f"✅ Установлен интервал <b>{exp}</b>\n💱 Пара: <b>{cfg['pair']}</b>",
+        reply_markup=build_main_keyboard(call.message.chat.id),
+    )
+
+
+@bot.message_handler(func=lambda m: m.text and m.text.startswith(("🔔 Авто:", "🔕 Авто:")))
+def toggle_auto_signal(message):
+    global auto_signal_enabled
+    auto_signal_enabled = not auto_signal_enabled
+    status_txt = (
+        "🔔 <b>Автосигнал включён!</b> Буду присылать сигнал каждые 10 минут."
+        if auto_signal_enabled
+        else "🔕 <b>Автосигнал на паузе.</b> Ручные кнопки продолжают работать."
+    )
+    bot.send_message(message.chat.id, status_txt, reply_markup=build_main_keyboard(message.chat.id))
+
+
+@bot.message_handler(func=lambda m: m.text == "🕯 Свечи S15")
+def status_s15(message):
+    lines = ["🕯 <b>Состояние 15-секундных свечей (S15):</b>\n"]
+    for pair in PAIRS:
+        cnt = len(candles_15s[pair])
+        lp = last_prices.get(pair)
+        p_str = f"{lp:.5f}" if lp else "синхронизация..."
+        lines.append(f"• <b>{pair}</b> — <code>{cnt}</code> свечей | <code>{p_str}</code>")
+    bot.send_message(message.chat.id, "\n".join(lines))
+
+
+@bot.message_handler(func=lambda m: m.text == "📊 Сводка")
+def show_summary(message):
+    cfg = get_user_cfg(message.chat.id)
+    if session_stats["last_auto_ts"]:
+        mins_ago = max(0, int((time.time() - session_stats["last_auto_ts"]) // 60))
+        last_auto_str = f"{mins_ago} мин назад"
+    else:
+        last_auto_str = "ещё не отправлялся (ждём первый цикл 10 мин)"
+
+    text = (
+        f"📊 <b>Сводка работы бота</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Текущая пара: <b>{cfg['pair']}</b>\n"
+        f"• Интервал ставки: <b>{cfg['exp']}</b>\n"
+        f"• Автосигнал (10 мин): <b>{'Включён' if auto_signal_enabled else 'Выключен'}</b>\n"
+        f"• Последний автосигнал: <i>{last_auto_str}</i>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"• Выдано сигналов: <b>{session_stats['total']}</b>\n"
+        f"  — 🟢 ВВЕРХ: <b>{session_stats['up']}</b>\n"
+        f"  — 🔴 ВНИЗ: <b>{session_stats['down']}</b>"
+    )
+    bot.send_message(message.chat.id, text)
+
+
+@bot.message_handler(func=lambda m: m.text == "🔥 Лучший сигнал сейчас")
+def scan_all_pairs(message):
+    cfg = get_user_cfg(message.chat.id)
+    wait_msg = bot.send_message(message.chat.id, "🔎 Ищу самый сильный сигнал по 8 парам на S15...")
+    best_report = None
+    best_code = "wait"
+
+    for pair in PAIRS:
+        try:
+            txt, code = analyze_pair(pair, cfg["exp"], is_auto=False)
+            if code in ("up", "down"):
+                best_report = txt
+                best_code = code
+                break
+        except Exception:
+            pass
+
+    bot.delete_message(message.chat.id, wait_msg.message_id)
+    if best_report:
+        record_signal_stat(best_code)
+        bot.send_message(message.chat.id, best_report)
+    else:
+        bot.send_message(
+            message.chat.id,
+            "🟡 Сейчас по всем парам на S15 спокойный рынок без чёткого перевеса. Загляни через полминуты.",
+        )
+
+
+@bot.message_handler(func=lambda m: m.text and m.text.startswith("🚀 Сигнал"))
+def single_signal(message):
+    cfg = get_user_cfg(message.chat.id)
+    try:
+        report, dir_code = analyze_pair(cfg["pair"], cfg["exp"], is_auto=False)
+        record_signal_stat(dir_code)
+        bot.send_message(message.chat.id, report, reply_markup=build_main_keyboard(message.chat.id))
+    except Exception as e:
+        bot.send_message(message.chat.id, f"⚠️ Не удалось получить котировки: {e}")
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    threading.Thread(target=run_health_server, daemon=True).start()
+    threading.Thread(target=candle_aggregator_loop, daemon=True).start()
+    threading.Thread(target=auto_signal_loop, daemon=True).start()
+
+    while True:
+        try:
+            bot.infinity_polling(timeout=20, long_polling_timeout=20)
+        except Exception:
+            time.sleep(3)
+                          
